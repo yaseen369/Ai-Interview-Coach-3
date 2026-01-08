@@ -1,641 +1,880 @@
-import React, { useState, useRef, useEffect, useCallback } from 'react';
-import './App.css';
-import {
-  FaMicrophone, FaStop, FaPlay, FaSpinner, FaRedo, FaVolumeUp, FaCheckCircle,
-  FaVolumeMute, FaLightbulb // Kept FaLightbulb for a potential "tips" feature if needed, though not explicitly styled yet.
-} from 'react-icons/fa';
-import { SiGooglegemini } from "react-icons/si"; // Using SiGooglegemini for a cool icon
+  import React, { useEffect, useMemo, useRef, useState } from "react";
+  import "./App.css";
 
-function App() {
-  const wsRef = useRef(null);
-  const [isConnected, setIsConnected] = useState(false);
-  const [status, setStatus] = useState('Connecting to backend...');
-  const [mediaRecorder, setMediaRecorder] = useState(null);
-  const [audioChunks, setAudioChunks] = useState([]);
-  const audioChunksRef = useRef([]); // Use ref for immediate access to chunks
-  const [isRecording, setIsRecording] = useState(false);
-  const [jobRole, setJobRole] = useState('');
-  const [interviews, setInterviews] = useState([]);
-  const currentQuestionIndexRef = useRef(0); // This ref will hold the index of the CURRENT question being answered/displayed
-  const reconnectTimeoutRef = useRef(null);
-  const reconnectInterval = useRef(1000);
-  const [isLoadingQuestions, setIsLoadingQuestions] = useState(false);
-  const [isProcessingAudio, setIsProcessingAudio] = useState(false);
-  const interviewReviewRef = useRef(null);
-  const [errorStatus, setErrorStatus] = useState('');
-  const audioContextRef = useRef(null);
-  const analyserRef = useRef(null);
-  const [micVolume, setMicVolume] = useState(0);
-  const [textInput, setTextInput] = useState('');
-  const [isTextInputMode, setIsTextInputMode] = useState(false);
-  const [isInterviewStarted, setIsInterviewStarted] = useState(false);
-  const [hasInterviewFinished, setHasInterviewFinished] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [interviewSummary, setInterviewSummary] = useState(''); // New state for interview summary
+  const API_BASE = "http://localhost:8000";
+  const WS_URL = "ws://localhost:8000/ws/interview";
 
+  const LS_JOBS_KEY = "ai_hiring_jobs_v2";
+  const LS_APPS_KEY = "ai_hiring_applications_v2";
 
-  // --- WebSocket Connection Management ---
-  const connectWebSocket = useCallback(() => {
-    if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
-      console.log("WebSocket already open or connecting.");
-      return;
+  // Demo credentials (frontend-only). Change these if you want.
+  const HR_USERNAME = "hr";
+  const HR_PASSWORD = "123456";
+
+  function loadJson(key, fallback) {
+    try {
+      const v = localStorage.getItem(key);
+      if (!v) return fallback;
+      return JSON.parse(v);
+    } catch {
+      return fallback;
+    }
+  }
+  function saveJson(key, value) {
+    localStorage.setItem(key, JSON.stringify(value));
+  }
+  function uid(prefix = "id") {
+    return `${prefix}_${Math.random().toString(16).slice(2)}_${Date.now()}`;
+  }
+  function clamp(n, min, max) {
+    const x = Number.isFinite(n) ? n : 0;
+    return Math.max(min, Math.min(max, x));
+  }
+  function ensureArray(v) {
+    return Array.isArray(v) ? v : [];
+  }
+  function normalizeAts(evaluation) {
+    const ev = evaluation || {};
+    const match = Number(ev.match_score);
+    return {
+      match_score: Number.isFinite(match) ? match : 0,
+      qualification_assessment: typeof ev.qualification_assessment === "string" ? ev.qualification_assessment : "",
+      strengths: ensureArray(ev.strengths),
+      weaknesses: ensureArray(ev.weaknesses),
+      keywords_matched: ensureArray(ev.keywords_matched),
+      keywords_missing: ensureArray(ev.keywords_missing),
+    };
+  }
+  function scoreFromInterview(interviews, totalLimit) {
+    const answered = ensureArray(interviews).filter((x) => (x?.answer || "").trim().length > 0).length;
+    const qLimit = Number(totalLimit);
+    const denom = Number.isFinite(qLimit) && qLimit > 0
+      ? qLimit
+      : Math.max(1, ensureArray(interviews).length || 1);
+    return clamp(Math.round((answered / denom) * 100), 0, 100);
+  }
+  function safeInterviewScoreFromAnswers(interviews) {
+    const qas = ensureArray(interviews);
+    const total = qas.length;
+    if (!total) return null;
+    const trivialAnswers = new Set([
+      "no",
+      "no.",
+      "yes",
+      "yes.",
+      "ok",
+      "ok.",
+      "okay",
+      "i don't know",
+      "i dont know",
+      "idk",
+      "idk.",
+    ]);
+    let meaningful = 0;
+    for (const qa of qas) {
+      const ans = String(qa?.answer || "").trim().toLowerCase();
+      if (ans.length < 20) continue;
+      if (trivialAnswers.has(ans)) continue;
+      if ([
+        "i guess i lied",
+        "i lied",
+        "no i cannot",
+        "no, i cannot",
+        "cannot help in this role",
+        "don't know",
+        "dont know",
+        "what do you mean",
+      ].some((bad) => ans.includes(bad))) continue;
+      meaningful += 1;
+    }
+    if (meaningful === 0) return 0;
+    return clamp(Math.round((meaningful / total) * 100), 0, 100);
+  }
+  function questionLimitFromJob(job) {
+    const q = Number(job?.questionCount);
+    return Number.isFinite(q) && q > 0 ? q : 4;
+  }
+  function computeFinalScore(resumeScore, interviewScore, job) {
+    if (!job) return null;
+    const rs = clamp(Number(resumeScore), 0, 100);
+    const is = clamp(Number(interviewScore), 0, 100);
+    let wr = Number(job.weightResume);
+    let wi = Number(job.weightInterview);
+    if (!Number.isFinite(wr) || !Number.isFinite(wi)) return null;
+    const total = wr + wi;
+    if (total <= 0) return null;
+    wr /= total;
+    wi /= total;
+    return clamp(Math.round(rs * wr + is * wi), 0, 100);
+  }
+
+export default function App() {
+  const [view, setView] = useState("candidate"); // candidate | hr
+  const [candidateStep, setCandidateStep] = useState("application"); // application | interview
+
+    // HR auth (IMPORTANT: not persisted; always requires password)
+    const [hrAuthed, setHrAuthed] = useState(false);
+    const [showHrLogin, setShowHrLogin] = useState(false);
+    const [hrLogin, setHrLogin] = useState({ username: "", password: "" });
+
+    // Jobs + selected job
+    const [jobs, setJobs] = useState(() => loadJson(LS_JOBS_KEY, []));
+    const [selectedJobId, setSelectedJobId] = useState(() => {
+      const initial = loadJson(LS_JOBS_KEY, []);
+      return initial?.[0]?.id || "";
+    });
+    const selectedJob = useMemo(() => jobs.find((j) => j.id === selectedJobId) || null, [jobs, selectedJobId]);
+
+    const [jobForm, setJobForm] = useState({
+      title: "",
+      requirements: "",
+      timeLimitSec: 60,
+      questionCount: 4,
+      weightResume: 0.6,
+      weightInterview: 0.4,
+    });
+
+    // Applications list (HR)
+    const [applications, setApplications] = useState(() => loadJson(LS_APPS_KEY, []));
+    const [topN, setTopN] = useState(15);
+
+    // Candidate info
+    const [candidate, setCandidate] = useState({ fullName: "", email: "", language: "en-US" });
+    const [resumeFile, setResumeFile] = useState(null);
+
+    // Hidden to candidate UI; stored for HR/report
+    const [ats, setAts] = useState(null);
+    const atsNormalized = useMemo(() => normalizeAts(ats), [ats]);
+    const extractedResumeTextRef = useRef("");
+
+    // Interview
+    const wsRef = useRef(null);
+    const lastQuestionRef = useRef("");
+    const autoSavedRef = useRef(false);
+
+    const [wsConnected, setWsConnected] = useState(false);
+  const [interviewStarted, setInterviewStarted] = useState(false);
+  const [interviewCompleted, setInterviewCompleted] = useState(false);
+  const [interviews, setInterviews] = useState([]); // {question, answer, feedback}
+  const [currentAnswer, setCurrentAnswer] = useState("");
+  const [interviewSummary, setInterviewSummary] = useState("");
+  const [interviewStartedAt, setInterviewStartedAt] = useState("");
+
+    const [status, setStatus] = useState("");
+    const [errorStatus, setErrorStatus] = useState("");
+    const [downloadingDoc, setDownloadingDoc] = useState(false);
+
+    // Persist jobs + apps
+    useEffect(() => saveJson(LS_JOBS_KEY, jobs), [jobs]);
+    useEffect(() => saveJson(LS_APPS_KEY, applications), [applications]);
+
+    // Security guard: never allow HR view without auth
+    useEffect(() => {
+      if (view === "hr" && !hrAuthed) {
+        setView("candidate");
+      }
+    }, [view, hrAuthed]);
+
+    // ---------------- HR auth ----------------
+    function openHr() {
+      setShowHrLogin(true);
+      setHrLogin({ username: "", password: "" });
+      setErrorStatus("");
+    }
+    function doHrLogin() {
+      const u = (hrLogin.username || "").trim();
+      const p = (hrLogin.password || "").trim();
+      if (u === HR_USERNAME && p === HR_PASSWORD) {
+        setHrAuthed(true);
+        setShowHrLogin(false);
+        setView("hr");
+        setStatus("HR login successful.");
+        setErrorStatus("");
+      } else {
+        setErrorStatus("Wrong HR username/password.");
+      }
+    }
+    function hrLogout() {
+      setHrAuthed(false);
+      setView("candidate");
+      setStatus("Logged out from HR.");
+      setErrorStatus("");
     }
 
-    const ws = new WebSocket('ws://localhost:8000/ws/interview');
-    wsRef.current = ws;
+    // ---------------- WebSocket ----------------
+    function connectWs() {
+      if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) return;
+
+      const ws = new WebSocket(WS_URL);
+      wsRef.current = ws;
 
     ws.onopen = () => {
-      console.log('WebSocket connected');
-      setIsConnected(true);
-      setStatus('Connected to backend.');
-      setErrorStatus(''); // Clear any previous error
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-        reconnectTimeoutRef.current = null;
+      setWsConnected(true);
+      setStatus("Connected to interview service.");
+      setErrorStatus("");
+      if (interviewStarted && !lastQuestionRef.current) {
+        sendStartInterviewPayload();
       }
-      reconnectInterval.current = 1000; // Reset reconnect interval on successful connection
     };
+      ws.onclose = () => {
+        setWsConnected(false);
+        setStatus("Disconnected.");
+      };
+      ws.onerror = () => {
+        setWsConnected(false);
+        setErrorStatus("WebSocket error. Restart backend and refresh.");
+      };
 
-    ws.onmessage = async (event) => {
-      const message = JSON.parse(event.data);
-      console.log("WebSocket message received:", message);
+      ws.onmessage = (event) => {
+        let message;
+        try {
+          message = JSON.parse(event.data);
+        } catch {
+          return;
+        }
 
-      switch (message.type) {
-        case 'question':
-          setStatus('AI Coach asked a question.');
-          setInterviews(prev => {
-            const newInterview = { question: message.data, answer: '', feedback: '' };
-            // Add the new question to the end of the interviews array
-            const updatedInterviews = [...prev, newInterview];
-            // Update the ref to point to the index of the newly added question
-            currentQuestionIndexRef.current = updatedInterviews.length - 1;
-            return updatedInterviews;
-          });
-          setIsLoadingQuestions(false);
-          setIsProcessingAudio(false); // Ensure audio processing state is off
-          await speakText(message.data);
-          break;
+        if (message.type === "question") {
+          const qText = (message.data || "").trim();
+          if (!qText) return;
+          if (qText === (lastQuestionRef.current || "").trim()) return;
 
-        case 'transcription':
-          setStatus('You said: ' + message.data);
-          setInterviews(prev => {
+          lastQuestionRef.current = qText;
+          setInterviews((prev) => [...prev, { question: qText, answer: "", feedback: "" }]);
+          return;
+        }
+
+        if (message.type === "feedback") {
+          // Store feedback for HR/report only
+          setInterviews((prev) => {
             const updated = [...prev];
-            // Ensure currentQuestionIndexRef.current points to the correct question
-            // and update its answer with the transcribed text.
-            if (updated[currentQuestionIndexRef.current]) {
-              updated[currentQuestionIndexRef.current].answer = message.data;
-            }
+            const idx = updated.length - 1;
+            if (idx >= 0) updated[idx] = { ...updated[idx], feedback: message.feedback || "" };
             return updated;
           });
-          break;
 
-        case 'feedback':
-          setStatus('Received feedback.');
-          setIsProcessingAudio(false); // Feedback received, stop processing indicator
-
-          setInterviews(prev => {
-            const updatedInterviews = [...prev];
-            const currentItemIndex = currentQuestionIndexRef.current; // The item that was just answered
-
-            // Apply feedback to the current interview item
-            if (updatedInterviews[currentItemIndex]) {
-              updatedInterviews[currentItemIndex].feedback = message.feedback;
-            }
-
-            if (message.next_question) {
-              // Add the next question to the array
-              updatedInterviews.push({ question: message.next_question, answer: '', feedback: '' });
-              // Update the ref to point to the newly added question
-              currentQuestionIndexRef.current = updatedInterviews.length - 1;
-              setStatus('AI Coach asked next question.');
-            } else {
-              // No next question means interview is complete
-              setHasInterviewFinished(true);
-              setStatus('Interview complete!');
-            }
-            return updatedInterviews;
-          });
-
-          // Speak feedback and next question (if any)
-          if (message.next_question) {
-            await speakText(message.feedback + ". " + message.next_question);
-          } else {
-            await speakText(message.feedback + ". Interview complete. Well done!");
+          // ✅ IMPORTANT FIX:
+          // Some backend versions send the next question inside the feedback payload (next_question),
+          // and do NOT send a separate "question" event.
+          const nextQ = (message.next_question || "").trim();
+          if (nextQ && nextQ !== (lastQuestionRef.current || "").trim()) {
+            lastQuestionRef.current = nextQ;
+            setInterviews((prev) => [...prev, { question: nextQ, answer: "", feedback: "" }]);
           }
-          break;
-
-        case 'summary':
-          setInterviewSummary(message.data);
-          console.log("Interview Summary Received:", message.data);
-          // Optionally speak the summary or a concluding remark after the summary is displayed
-          // await speakText("Here is a summary of your interview performance.");
-          break;
-
-        case 'interview_complete':
-          setHasInterviewFinished(true);
-          setStatus('Interview complete!');
-          setIsProcessingAudio(false);
-          break;
-
-        case 'error':
-          setErrorStatus(`Error: ${message.data}`);
-          setStatus('Error occurred.');
-          setIsLoadingQuestions(false);
-          setIsProcessingAudio(false);
-          console.error("Backend Error:", message.data);
-          // If a critical error occurs, might need to reset interview state
-          setJobRole('');
-          setInterviews([]);
-          currentQuestionIndexRef.current = 0;
-          setIsInterviewStarted(false);
-          setHasInterviewFinished(false);
-          setInterviewSummary(''); // Clear summary on error
-          break;
-
-        default:
-          console.warn('Unknown message type:', message.type);
-      }
-
-      // Scroll to bottom of interview review panel
-      if (interviewReviewRef.current) {
-        interviewReviewRef.current.scrollTop = interviewReviewRef.current.scrollHeight;
-      }
-    };
-
-    ws.onclose = (event) => {
-      setIsConnected(false);
-      setStatus('Disconnected from backend. Reconnecting...');
-      console.log('WebSocket disconnected:', event.code, event.reason);
-      if (!event.wasClean) {
-        // Attempt to reconnect if disconnect was not clean (e.g., server went down)
-        reconnectTimeoutRef.current = setTimeout(connectWebSocket, reconnectInterval.current);
-        reconnectInterval.current = Math.min(reconnectInterval.current * 2, 30000); // Exponential backoff, max 30s
-      }
-    };
-
-    ws.onerror = (error) => {
-      console.error('WebSocket error:', error);
-      setErrorStatus('WebSocket error. See console for details.');
-      setStatus('Connection error.');
-      ws.close(); // Close the socket to trigger onclose and reconnect logic
-    };
-  }, []); // Removed 'interviews' from dependency array to prevent unnecessary recreations
-
-  useEffect(() => {
-    connectWebSocket();
-    return () => {
-      if (wsRef.current) {
-        wsRef.current.close();
-      }
-      if (reconnectTimeoutRef.current) {
-        clearTimeout(reconnectTimeoutRef.current);
-      }
-    };
-  }, [connectWebSocket]);
-
-  // --- Speech Synthesis ---
-  const speakText = async (text) => {
-    if (isMuted) {
-      console.log("Speech synthesis muted.");
-      return;
-    }
-
-    if ('speechSynthesis' in window) {
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.lang = 'en-US';
-      utterance.pitch = 1;
-      utterance.rate = 1;
-      // Optional: Set voice
-      const voices = window.speechSynthesis.getVoices();
-      // Prefer Google voices for a better quality, or a general English voice
-      const preferredVoices = voices.filter(voice =>
-        voice.lang === 'en-US' && (voice.name.includes('Google') || voice.name.includes('Microsoft') || voice.name.includes('default'))
-      );
-      if (preferredVoices.length > 0) {
-        utterance.voice = preferredVoices[0]; // Take the first preferred one
-      } else {
-        // Fallback to any English voice
-        const enUsVoice = voices.find(voice => voice.lang === 'en-US');
-        if (enUsVoice) {
-          utterance.voice = enUsVoice;
+          return;
         }
+
+        if (message.type === "summary") {
+          setInterviewSummary(message.data || "");
+          return;
+        }
+
+        if (message.type === "interview_complete") {
+          setInterviewCompleted(true);
+          setStatus("Interview complete.");
+          return;
+        }
+
+        if (message.type === "error") {
+          setErrorStatus(`Error occurred.: ${message.data}`);
+        }
+      };
+    }
+
+    function disconnectWs() {
+      try { wsRef.current?.close(); } catch {}
+      wsRef.current = null;
+      setWsConnected(false);
+    }
+
+    // ---------------- HR jobs ----------------
+    function createJob() {
+      if (!jobForm.title.trim()) return setErrorStatus("Please enter a job title.");
+      if (!jobForm.requirements.trim()) return setErrorStatus("Please enter job requirements/description.");
+      setErrorStatus("");
+
+      const wR = clamp(Number(jobForm.weightResume), 0, 1);
+      const wI = clamp(Number(jobForm.weightInterview), 0, 1);
+      const sum = wR + wI || 1;
+
+      const newJob = {
+        id: uid("job"),
+        title: jobForm.title.trim(),
+        requirements: jobForm.requirements.trim(),
+        timeLimitSec: clamp(Number(jobForm.timeLimitSec), 10, 600),
+        questionCount: clamp(Number(jobForm.questionCount), 1, 20),
+        weightResume: wR / sum,
+        weightInterview: wI / sum,
+        createdAt: new Date().toISOString(),
+      };
+
+      setJobs((prev) => [newJob, ...prev]);
+      setSelectedJobId(newJob.id);
+      setJobForm({ title: "", requirements: "", timeLimitSec: 60, questionCount: 4, weightResume: 0.6, weightInterview: 0.4 });
+      setStatus("Job created.");
+    }
+
+    function deleteJob(jobId) {
+      setJobs((prev) => prev.filter((j) => j.id !== jobId));
+      setApplications((prev) => prev.filter((a) => a.jobId !== jobId));
+    }
+
+    // ---------------- Candidate: Upload resume ----------------
+    async function uploadResumeForAts() {
+      if (!selectedJob) throw new Error("HR must create/select a job first.");
+      if (!resumeFile) throw new Error("Please choose a resume file (PDF/DOCX/TXT).");
+
+      setErrorStatus("");
+      setStatus("Uploading resume...");
+
+      const fd = new FormData();
+      fd.append("file", resumeFile);
+      fd.append("job_role", selectedJob.title);
+      fd.append("language", candidate.language);
+      fd.append("job_description", selectedJob.requirements);
+
+      const res = await fetch(`${API_BASE}/upload_resume`, { method: "POST", body: fd });
+      if (!res.ok) throw new Error((await res.text()) || "Failed to upload resume.");
+
+      const data = await res.json();
+      setAts(data?.evaluation || null);
+      extractedResumeTextRef.current = data?.extracted_resume_text || "";
+      setStatus("Resume uploaded. Start the interview.");
+    }
+
+  // ---------------- Candidate: Start interview ----------------
+  function sendStartInterviewPayload() {
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return false;
+    wsRef.current.send(JSON.stringify({
+      type: "start_interview",
+      data: {
+        jobRole: selectedJob.title,
+        language: candidate.language,
+        jobDescription: selectedJob.requirements,
+        resumeContent: extractedResumeTextRef.current || "",
+        timeLimitSec: selectedJob.timeLimitSec,
+        questionCount: selectedJob.questionCount,
       }
+    }));
+    setStatus("Interview started.");
+    return true;
+  }
 
-      window.speechSynthesis.speak(utterance);
-    } else {
-      console.warn('Speech synthesis not supported in this browser.');
-    }
-  };
+  function startInterview() {
+    if (!selectedJob) return setErrorStatus("Select a job first.");
+    if (!candidate.fullName.trim()) return setErrorStatus("Please enter your full name.");
+    const emailKey = (candidate.email || "").trim().toLowerCase();
+    if (!emailKey) return setErrorStatus("Please enter your email.");
+    if (!resumeFile) return setErrorStatus("Please upload your resume first.");
+    if (!ats) return setErrorStatus("Please upload your resume first (evaluation must be generated).");
 
-  // --- Audio Recording Logic ---
-  const startRecording = async () => {
-    setErrorStatus(''); // Clear any previous error
-    setAudioChunks([]);
-    audioChunksRef.current = []; // Clear the ref as well
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-        const mediaRecorderInstance = new MediaRecorder(stream, { mimeType: 'audio/webm' });
-
-        mediaRecorderInstance.ondataavailable = (event) => {
-          if (event.data.size > 0) {
-            setAudioChunks((prev) => [...prev, event.data]);
-            audioChunksRef.current.push(event.data);
-            console.log("Audio chunk available, size:", event.data.size, "Total chunks in ref:", audioChunksRef.current.length);
-          } else {
-            console.log("Audio chunk available, but size is 0. Event data:", event.data);
-          }
-        };
-
-        mediaRecorderInstance.onstop = async () => {
-          setIsProcessingAudio(true); // Set processing state
-          console.log("MediaRecorder stopped. Final audioChunksRef.current:", audioChunksRef.current);
-          const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorderInstance.mimeType });
-          console.log("Audio Blob created. Size:", audioBlob.size, "Type:", audioBlob.type);
-
-          if (audioBlob.size > 0 && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-            try {
-              // Set the answer in the frontend immediately after recording stops
-              // This is a placeholder, actual transcription comes from backend
-              setInterviews(prev => {
-                const updated = [...prev];
-                if (updated[currentQuestionIndexRef.current]) {
-                  updated[currentQuestionIndexRef.current].answer = 'Processing audio...'; // Indicate processing
-                }
-                return updated;
-              });
-              await wsRef.current.send(audioBlob);
-              console.log("Audio Blob sent to backend.");
-              setAudioChunks([]); // Clear chunks after sending
-              audioChunksRef.current = []; // Clear ref as well
-            } catch (error) {
-              console.error("Error sending audio blob over WebSocket:", error);
-              setErrorStatus("Failed to send audio. Please check your connection.");
-              setIsProcessingAudio(false); // Reset processing state on send error
-            }
-          } else {
-            const errorMessage = audioBlob.size === 0
-              ? "No audio recorded or connection lost. Please ensure your microphone is working."
-              : "WebSocket connection not open.";
-            setErrorStatus(errorMessage);
-            console.error(errorMessage);
-            setIsProcessingAudio(false); // Reset processing state if not sent
-          }
-          // Stop all tracks in the stream
-          stream.getTracks().forEach(track => track.stop());
-        };
-
-        mediaRecorderInstance.onerror = (event) => {
-          console.error("MediaRecorder error:", event.error);
-          setErrorStatus(`Recording error: ${event.error.name}.`);
-          setIsRecording(false);
-          setIsProcessingAudio(false);
-          // Stop all tracks in the stream on error
-          stream.getTracks().forEach(track => track.stop());
-        };
-
-
-        mediaRecorderInstance.start();
-        console.log("MediaRecorder started. State:", mediaRecorderInstance.state);
-        setMediaRecorder(mediaRecorderInstance);
-        setIsRecording(true);
-        setStatus('Recording...');
-        setupAudioVisualizer(stream);
-
-      } catch (err) {
-        console.error('Error accessing microphone:', err);
-        setErrorStatus(`Microphone access denied or error: ${err.name}. Please ensure permissions are granted.`);
-        setIsRecording(false);
-        setIsProcessingAudio(false);
-      }
-    } else {
-      setErrorStatus("Cannot record: Not connected to backend.");
-      console.error("Cannot record: WebSocket not open.");
-    }
-  };
-
-  const stopRecording = () => {
-    if (mediaRecorder) {
-      mediaRecorder.stop();
-      setIsRecording(false);
-      setStatus('Processing audio...');
-      // The onstop event handler will now manage sending the blob and setting processing state
-    }
-  };
-
-  const setupAudioVisualizer = (stream) => {
-    if (!audioContextRef.current) {
-      audioContextRef.current = new (window.AudioContext || window.webkitAudioContext)();
-    }
-    const audioContext = audioContextRef.current;
-
-    const source = audioContext.createMediaStreamSource(stream);
-    const analyser = audioContext.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
-    analyserRef.current = analyser;
-
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-    const updateVolume = () => {
-      analyser.getByteFrequencyData(dataArray);
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        sum += dataArray[i];
-      }
-      let average = sum / dataArray.length;
-      setMicVolume(average);
-      if (isRecording) {
-        requestAnimationFrame(updateVolume);
-      }
-    };
-    updateVolume();
-  };
-
-  useEffect(() => {
-    // Cleanup visualizer on unmount or recording stop
-    if (!isRecording && audioContextRef.current) {
-      if (audioContextRef.current.state === 'running') {
-        // audioContextRef.current.close(); // Closing context can cause issues for subsequent recordings
-      }
-      // Ensure all tracks are stopped when recording stops
-      if (mediaRecorder && mediaRecorder.stream) {
-        mediaRecorder.stream.getTracks().forEach(track => track.stop());
-      }
-    }
-  }, [isRecording, mediaRecorder]);
-
-
-  // --- Interview Flow Logic ---
-  const startInterview = async () => {
-    if (!jobRole.trim()) {
-      setErrorStatus("Please enter a job role to start the interview.");
-      return;
-    }
-    setErrorStatus(''); // Clear any previous error
-    setIsInterviewStarted(true);
-    setHasInterviewFinished(false);
-    setInterviews([]); // Clear previous interviews
-    currentQuestionIndexRef.current = 0; // Reset index for new interview
-    setInterviewSummary(''); // Clear previous summary
-    setIsLoadingQuestions(true);
-    setStatus('Starting interview...');
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        await wsRef.current.send(JSON.stringify({ type: "start_interview", data: { jobRole: jobRole } }));
-        console.log("Start interview message sent for role:", jobRole);
-      } catch (error) {
-        console.error("Failed to send start_interview message:", error);
-        setErrorStatus("Failed to start interview. Please check connection.");
-        setIsLoadingQuestions(false);
-        setIsInterviewStarted(false);
-      }
-    } else {
-      setErrorStatus("Not connected to backend. Please wait or refresh.");
-      setIsLoadingQuestions(false);
-      setIsInterviewStarted(false);
-    }
-  };
-
-  const handleTextInputSubmit = async () => {
-    if (!textInput.trim()) {
-      setErrorStatus("Please enter your answer.");
-      return;
-    }
-    setErrorStatus('');
-    setIsProcessingAudio(true); // Use this for text input as well to show processing
-    setStatus('Sending text answer for feedback...');
-
-    if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-      try {
-        // Update UI with the text answer immediately
-        setInterviews(prev => {
-          const updated = [...prev];
-          if (updated[currentQuestionIndexRef.current]) {
-            updated[currentQuestionIndexRef.current].answer = textInput;
-          }
-          return updated;
-        });
-
-        await wsRef.current.send(JSON.stringify({ type: "text_answer", data: { answer: textInput } }));
-        console.log("Text answer sent:", textInput);
-        setTextInput(''); // Clear input after sending
-      } catch (error) {
-        console.error("Failed to send text answer:", error);
-        setErrorStatus("Failed to send answer. Please check your connection.");
-        setIsProcessingAudio(false);
-      }
-    } else {
-      setErrorStatus("Not connected to backend.");
-      setIsProcessingAudio(false);
-    }
-  };
-
-  const startNewInterview = () => {
-    setJobRole('');
+    setErrorStatus("");
+    setStatus("Starting interview...");
+    setInterviewStarted(true);
+    setInterviewCompleted(false);
+    autoSavedRef.current = false;
     setInterviews([]);
-    currentQuestionIndexRef.current = 0;
-    setJobRole(''); // Clear job role input
-    setIsInterviewStarted(false);
-    setHasInterviewFinished(false);
-    setErrorStatus('');
-    setStatus('Ready to start a new interview.');
-    setInterviewSummary(''); // Clear summary for new interview
-    connectWebSocket(); // Reconnect websocket just in case
-  };
+    setInterviewSummary("");
+    setCurrentAnswer("");
+    lastQuestionRef.current = "";
+    setInterviewStartedAt(new Date().toISOString());
 
-  // Scroll to the latest question/answer in the review panel
-  useEffect(() => {
-    if (interviewReviewRef.current) {
-      // Small delay to ensure render before scroll
-      setTimeout(() => {
-        interviewReviewRef.current.scrollTop = interviewReviewRef.current.scrollHeight;
-      }, 100);
+    if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) {
+      connectWs();
     }
-  }, [interviews]); // Trigger scroll when interviews state updates
 
-  const toggleMute = () => {
-    setIsMuted(prev => {
-      const newState = !prev;
-      if (newState) { // If muting
-        if ('speechSynthesis' in window) {
-          window.speechSynthesis.cancel(); // Stop any ongoing speech
-        }
+    let attempts = 0;
+    const trySend = () => {
+      attempts += 1;
+      if (sendStartInterviewPayload()) return;
+      if (attempts >= 10) {
+        setErrorStatus("WebSocket not connected yet. Try again.");
+        return;
       }
-      return newState;
-    });
-  };
+      setTimeout(trySend, 200);
+    };
+    trySend();
+  }
 
-  return (
-    <div className="App">
-      <header className="App-header">
-        <h1>
-          <SiGooglegemini className="gemini-icon" /> Yaseen's AI Interview Coach
-        </h1>
-        <p className="subtitle">Master Your Interviews with AI-Powered Feedback</p>
-      </header>
+    function sendTextAnswer() {
+      if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN) return setErrorStatus("WebSocket not connected.");
+      const answer = currentAnswer.trim();
+      if (!answer) return;
 
-      <div className="container">
-        {!isInterviewStarted ? (
-          <div className="panel start-panel">
-            <h2>Start Your Interview</h2>
-            {errorStatus && <p className="error-message">{errorStatus}</p>}
-            <div className="input-group">
-              <input
-                type="text"
-                placeholder="Enter job role (e.g., 'Software Engineer', 'Product Manager')"
-                value={jobRole}
-                onChange={(e) => setJobRole(e.target.value)}
-                onKeyPress={(e) => {
-                  if (e.key === 'Enter') {
-                    startInterview();
-                  }
-                }}
-                className="form-control"
-                disabled={isLoadingQuestions}
-              />
-              <button
-                onClick={startInterview}
-                className="btn btn-primary"
-                disabled={!isConnected || isLoadingQuestions || !jobRole.trim()}
-              >
-                {isLoadingQuestions ? (
-                  <>
-                    <FaSpinner className="spinner" /> Generating...
-                  </>
-                ) : (
-                  'Start Interview'
-                )}
-              </button>
-            </div>
-            <p className="status-message">{status}</p>
+      setInterviews((prev) => {
+        const updated = [...prev];
+        const idx = updated.length - 1;
+        if (idx >= 0) updated[idx] = { ...updated[idx], answer };
+        return updated;
+      });
+
+      setCurrentAnswer("");
+      wsRef.current.send(JSON.stringify({ type: "text_answer", data: { answer } }));
+      setStatus("Answer submitted.");
+    }
+
+    // ---------------- AUTO record application on interview completion ----------------
+    useEffect(() => {
+      if (!interviewCompleted) return;
+      if (!selectedJob) return;
+      if (autoSavedRef.current) return;
+
+      const emailKey = (candidate.email || "").trim().toLowerCase();
+      if (!emailKey) return;
+
+      const resumeScore = clamp(Number(atsNormalized.match_score), 0, 100);
+      const interviewScore = safeInterviewScoreFromAnswers(interviews) ?? scoreFromInterview(interviews, questionLimitFromJob(selectedJob));
+      const finalScore = clamp(Math.round(resumeScore * selectedJob.weightResume + interviewScore * selectedJob.weightInterview), 0, 100);
+
+      const record = {
+        id: uid("app"),
+        jobId: selectedJob.id,
+        jobTitle: selectedJob.title,
+        candidateName: candidate.fullName?.trim() || "Unnamed Applicant",
+        candidateEmail: emailKey,
+        resumeScore,
+        interviewScore,
+        finalScore,
+        ats: atsNormalized,
+        interviewSummary: interviewSummary || "",
+        interviews: ensureArray(interviews),
+        resumeExtracted: extractedResumeTextRef.current || "",
+        startedAt: interviewStartedAt || new Date().toISOString(),
+        completedAt: new Date().toISOString(),
+        createdAt: new Date().toISOString(),
+      };
+
+      // One record per email per job (upsert)
+      setApplications((prev) => {
+        const next = [...prev];
+        const idx = next.findIndex((a) => a.jobId === selectedJob.id && (a.candidateEmail || "").toLowerCase() === emailKey);
+        if (idx >= 0) next[idx] = { ...record, id: next[idx].id };
+        else next.unshift(record);
+        return next;
+      });
+
+      autoSavedRef.current = true;
+      setStatus("Application submitted automatically. Thank you!");
+    }, [interviewCompleted, interviewSummary, interviews, atsNormalized, selectedJob, candidate.email, candidate.fullName]);
+
+  const rankedForSelectedJob = useMemo(() => {
+    if (!selectedJob) return [];
+      return applications
+        .filter((a) => a.jobId === selectedJob.id)
+        .map((a) => {
+          const computedInterviewScore = safeInterviewScoreFromAnswers(a.interviews) ?? scoreFromInterview(a.interviews, questionLimitFromJob(selectedJob));
+          const computedFinalScore = computeFinalScore(a.resumeScore, computedInterviewScore, selectedJob);
+          return {
+            ...a,
+            computedInterviewScore,
+            computedFinalScore: computedFinalScore ?? a.finalScore ?? 0
+          };
+        })
+      .sort((a, b) => (b.computedFinalScore || 0) - (a.computedFinalScore || 0));
+  }, [applications, selectedJob]);
+
+  const isApplicationReady = Boolean(
+    selectedJob &&
+    (candidate.fullName || "").trim() &&
+    (candidate.email || "").trim() &&
+    resumeFile &&
+    ats
+  );
+
+  useEffect(() => {
+    if (view !== "candidate") return;
+    if (candidateStep === "interview" && !isApplicationReady) {
+      setCandidateStep("application");
+    }
+  }, [view, candidateStep, isApplicationReady]);
+
+  async function downloadDocx(appRecord) {
+    if (!appRecord || !selectedJob) return;
+    setDownloadingDoc(true);
+    setErrorStatus("");
+    try {
+      const response = await fetch(`${API_BASE}/generate_summary_document`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          applicant_name: appRecord.candidateName,
+          job_role: selectedJob.title,
+          job_description: selectedJob.requirements,
+          resume_content: appRecord.resumeExtracted || "",
+          ats_evaluation: appRecord.ats,
+          interview_questions: appRecord.interviews,
+          interview_summary: appRecord.interviewSummary,
+          language: candidate.language,
+          final_score: appRecord.computedFinalScore ?? appRecord.finalScore,
+          resume_score: appRecord.resumeScore,
+          interview_score: appRecord.computedInterviewScore ?? appRecord.interviewScore,
+          weight_resume: selectedJob.weightResume,
+          weight_interview: selectedJob.weightInterview,
+          interview_started_at: appRecord.startedAt,
+          interview_completed_at: appRecord.completedAt,
+        }),
+      });
+
+      if (!response.ok) {
+        const text = await response.text();
+        throw new Error(`HTTP ${response.status} – ${text || response.statusText}`);
+      }
+
+      const blob = await response.blob();
+      const url = window.URL.createObjectURL(blob);
+
+      const cd = response.headers.get("Content-Disposition");
+      let filename = "candidate_report.docx";
+      if (cd) {
+        const m = cd.match(/filename="(.+)"/);
+        if (m && m[1]) filename = m[1];
+      }
+
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.URL.revokeObjectURL(url);
+      setStatus("DOCX report downloaded.");
+    } catch (e) {
+      setErrorStatus(`Error occurred.: ${e.message}`);
+    } finally {
+      setDownloadingDoc(false);
+    }
+  }
+
+
+    return (
+      <div className="App">
+        <header className="app-header">
+          <div className="app-title">
+            <h1>AI Hiring Tool</h1>
+            <p className="subtitle">Candidate-first • HR secured • ATS + Timed Interview • Ranked Shortlist</p>
           </div>
-        ) : (
-          <div className="interview-container">
-            <div className="interview-panel panel">
-              {errorStatus && <p className="error-message">{errorStatus}</p>}
-              <p className="status-message">{status}</p>
 
-              {!hasInterviewFinished ? (
-                <>
-                  <div className="question-display">
-                    {interviews[currentQuestionIndexRef.current] && (
-                      // Apply key to force re-animation when question changes
-                      <h3 key={interviews[currentQuestionIndexRef.current].question}>
-                        Q{currentQuestionIndexRef.current + 1}: {interviews[currentQuestionIndexRef.current].question}
-                      </h3>
-                    )}
-                    {isLoadingQuestions && (
-                      <p className="loading-indicator">
-                        <FaSpinner className="spinner" /> Generating next question...
-                      </p>
-                    )}
-                  </div>
+          <div className="top-actions">
+            {view === "candidate" ? (
+              <button className="btn btn-secondary" onClick={openHr}>HR Login</button>
+            ) : (
+              <>
+                <button className="btn btn-secondary" onClick={() => setView("candidate")}>Back to Candidate</button>
+                <button className="btn btn-danger" onClick={hrLogout}>Logout</button>
+              </>
+            )}
+          </div>
+        </header>
 
-                  <div className="controls">
-                    <button
-                      onClick={isRecording ? stopRecording : startRecording}
-                      className={`btn ${isRecording ? 'btn-danger' : 'btn-primary'}`}
-                      disabled={!isConnected || isLoadingQuestions || isProcessingAudio || !interviews[currentQuestionIndexRef.current]?.question}
-                    >
-                      {isRecording ? <FaStop /> : <FaMicrophone />}
-                      {isRecording ? ' Stop Recording' : ' Start Recording'}
-                    </button>
-                    <button
-                      onClick={toggleMute}
-                      className="btn btn-secondary"
-                      title={isMuted ? "Unmute AI Voice" : "Mute AI Voice"}
-                    >
-                      {isMuted ? <FaVolumeMute /> : <FaVolumeUp />} AI Voice
-                    </button>
-                  </div>
+        {(status || errorStatus) && (
+          <div className="status-wrap">
+            {status && <div className="status-message">{status}</div>}
+            {errorStatus && <div className="error-message">{errorStatus}</div>}
+          </div>
+        )}
 
-                  {isRecording && (
-                    <div className="mic-volume-indicator">
-                      <div className="volume-bar" style={{ width: `${micVolume * 1.5}px` }}></div> {/* Scale volume for better visual */}
-                      <span className="recording-text-indicator">Recording audio...</span>
-                    </div>
-                  )}
-                  {isProcessingAudio && !isRecording && (
-                    <p className="processing-text-indicator">
-                      <FaSpinner className="spinner" /> Processing audio and generating feedback...
-                    </p>
-                  )}
+        {showHrLogin && (
+          <div className="modal-backdrop" onClick={() => setShowHrLogin(false)}>
+            <div className="modal" onClick={(e) => e.stopPropagation()}>
+              <h2>HR Login</h2>
 
-                  <div className="text-input-section">
-                    <button
-                      onClick={() => setIsTextInputMode(!isTextInputMode)}
-                      className="btn btn-info toggle-text-input"
-                      disabled={isLoadingQuestions || isProcessingAudio}
-                    >
-                      {isTextInputMode ? 'Use Microphone Instead' : 'Type Answer Instead'}
-                    </button>
-                    {isTextInputMode && (
-                      <div className="text-input-group">
-                        <textarea
-                          placeholder="Type your answer here..."
-                          value={textInput}
-                          onChange={(e) => setTextInput(e.target.value)}
-                          className="form-control text-area"
-                          rows="4"
-                          disabled={isProcessingAudio}
-                        ></textarea>
-                        <button
-                          onClick={handleTextInputSubmit}
-                          className="btn btn-success"
-                          disabled={!textInput.trim() || isProcessingAudio}
-                        >
-                          Submit Answer
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <div className="interview-complete-message">
-                  <p><FaCheckCircle className="success-icon" /> All questions answered! Well done! 🎉</p>
-                  {interviewSummary && (
-                    <div className="interview-summary-section">
-                      <h3>Interview Summary & Tips</h3>
-                      <div dangerouslySetInnerHTML={{ __html: interviewSummary.replace(/\n/g, '<br/>') }} />
-                    </div>
-                  )}
-                  <button onClick={startNewInterview} className="btn btn-success">
-                    <FaRedo /> Start New Interview
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="interview-review-panel panel">
-              <h3>Your Interview Summary</h3>
-              <div className="interview-review" ref={interviewReviewRef}>
-                {interviews.map((item, index) => (
-                  <div key={index} className="interview-item">
-                    <h4>Q{index + 1}: {item.question}</h4>
-                    <p className="your-answer">
-                      <strong>Your Answer:</strong>
-                      {/* Display actual answer, or processing indicator if current question and processing */}
-                      {item.answer ? item.answer :
-                       (index === currentQuestionIndexRef.current && isProcessingAudio ? <span className="processing-text-indicator">Processing answer...</span> : 'Not answered yet.')}
-                    </p>
-                    <p className="feedback">
-                      <strong>Feedback:</strong>
-                      {/* Display actual feedback, or generating indicator if current question and processing */}
-                      {item.feedback ? item.feedback :
-                       (index === currentQuestionIndexRef.current && isProcessingAudio ? <span className="processing-text-indicator">Generating feedback...</span> : 'Awaiting feedback.')}
-                    </p>
-                  </div>
-                ))}
+              <div className="field">
+                <label>Username</label>
+                <input className="input" value={hrLogin.username} onChange={(e) => setHrLogin((p) => ({ ...p, username: e.target.value }))} />
               </div>
+
+              <div className="field">
+                <label>Password</label>
+                <input className="input" type="password" value={hrLogin.password} onChange={(e) => setHrLogin((p) => ({ ...p, password: e.target.value }))} />
+              </div>
+
+              <div className="row">
+                <button className="btn btn-primary" onClick={doHrLogin}>Login</button>
+                <button className="btn btn-secondary" onClick={() => setShowHrLogin(false)}>Cancel</button>
+              </div>
+
+              <details className="details">
+                <summary>Demo credentials</summary>
+                <div className="small">Username: <b>{HR_USERNAME}</b></div>
+                <div className="small">Password: <b>{HR_PASSWORD}</b></div>
+              </details>
             </div>
           </div>
         )}
-      </div>
-    </div>
-  );
-}
 
-export default App;
+        <main className="main-content">
+          {view === "candidate" && (
+            <>
+              {candidateStep === "application" && (
+                <div className="grid-2">
+                  <section className="panel">
+                    <div className="panel-header"><h2>Job</h2></div>
+                    <div className="row">
+                      <div className="field">
+                        <label>Selected Job</label>
+                        <select className="input" value={selectedJobId} onChange={(e) => setSelectedJobId(e.target.value)}>
+                          {jobs.length === 0 && <option value="">No jobs yet (HR must create)</option>}
+                          {jobs.map((j) => <option key={j.id} value={j.id}>{j.title}</option>)}
+                        </select>
+                      </div>
+
+                      {selectedJob && (
+                        <div className="mini">
+                          <div className="mini-pill">Questions: {selectedJob.questionCount}</div>
+                          <div className="mini-pill">Time limit: {selectedJob.timeLimitSec}s</div>
+                        </div>
+                      )}
+                    </div>
+
+                    {selectedJob && (
+                      <details className="details">
+                        <summary>View job requirements</summary>
+                        <pre className="pre">{selectedJob.requirements}</pre>
+                      </details>
+                    )}
+                  </section>
+
+                  <section className="panel">
+                    <div className="panel-header"><h2>Application</h2></div>
+
+                    <div className="field">
+                      <label>Full Name</label>
+                      <input className="input" value={candidate.fullName} onChange={(e) => setCandidate((p) => ({ ...p, fullName: e.target.value }))} />
+                    </div>
+
+                    <div className="field">
+                      <label>Email</label>
+                      <input className="input" value={candidate.email} onChange={(e) => setCandidate((p) => ({ ...p, email: e.target.value }))} />
+                    </div>
+
+                    <div className="field">
+                      <label>Language</label>
+                      <select className="input" value={candidate.language} onChange={(e) => setCandidate((p) => ({ ...p, language: e.target.value }))}>
+                        <option value="en-US">English (en-US)</option>
+                        <option value="tr-TR">Turkish (tr-TR)</option>
+                        <option value="ar-SA">Arabic (ar-SA)</option>
+                        <option value="fr-FR">French (fr-FR)</option>
+                      </select>
+                    </div>
+
+                    <div className="field">
+                      <label>Upload Resume (PDF/DOCX/TXT)</label>
+                      <input className="input" type="file" accept=".pdf,.docx,.txt" onChange={(e) => setResumeFile(e.target.files?.[0] || null)} />
+                    </div>
+
+                    <div className="row">
+                      <button className="btn btn-primary" onClick={async () => {
+                        try { await uploadResumeForAts(); }
+                        catch (e) { setErrorStatus(`Error occurred.: ${e.message}`); }
+                      }}>Upload Resume</button>
+
+                      <button className="btn btn-secondary" onClick={() => {
+                        setAts(null);
+                        extractedResumeTextRef.current = "";
+                        setStatus("Cleared resume.");
+                      }}>Clear</button>
+                    </div>
+
+                    <div className="row">
+                      <button className="btn btn-success" disabled={!isApplicationReady} onClick={() => setCandidateStep("interview")}>
+                        Continue to Interview
+                      </button>
+                    </div>
+
+                    <p className="hint">
+                      Finish the application and upload your resume to unlock the interview.
+                    </p>
+                  </section>
+                </div>
+              )}
+
+              {candidateStep === "interview" && (
+                <section className="panel">
+                  <div className="panel-header"><h2>Timed Interview (Text)</h2></div>
+
+                  <div className="row">
+                    <button className="btn btn-secondary" onClick={() => setCandidateStep("application")}>Back to Application</button>
+                    <div className="mini">
+                      {selectedJob && <div className="mini-pill">Job: {selectedJob.title}</div>}
+                      {candidate.fullName && <div className="mini-pill">Candidate: {candidate.fullName}</div>}
+                    </div>
+                  </div>
+
+                  <div className="row">
+                    <button className="btn btn-success" onClick={startInterview} disabled={!selectedJob || interviewStarted}>
+                      {interviewStarted ? "Interview Started" : "Start Interview"}
+                    </button>
+                  </div>
+
+                  {interviewStarted && (
+                    <>
+                      <div className="qa">
+                        <h3>Questions</h3>
+                        {interviews.length === 0 && <div className="muted">Waiting for first question...</div>}
+
+                        {interviews.map((it, idx) => (
+                          <div className="qa-item" key={idx}>
+                            <div className="q"><b>Q{idx + 1}:</b> {it.question}</div>
+                            <div className="a"><b>Your Answer:</b> {it.answer || <span className="muted">—</span>}</div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="field">
+                        <label>Your Answer</label>
+                        <textarea className="textarea" rows={3} value={currentAnswer} onChange={(e) => setCurrentAnswer(e.target.value)} />
+                      </div>
+
+                      <div className="row">
+                        <button className="btn btn-primary" onClick={sendTextAnswer} disabled={!currentAnswer.trim()}>Submit Answer</button>
+                      </div>
+
+                      {interviewCompleted && (
+                        <div className="success-box">
+                          <b>Interview finished.</b> Your application has been submitted automatically.
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+            </>
+          )}
+
+          {view === "hr" && hrAuthed && (
+            <div className="grid-2">
+              <section className="panel">
+                <div className="panel-header"><h2>Create Job</h2></div>
+
+                <div className="field">
+                  <label>Job Title</label>
+                  <input className="input" value={jobForm.title} onChange={(e) => setJobForm((p) => ({ ...p, title: e.target.value }))} />
+                </div>
+
+                <div className="field">
+                  <label>Requirements / Description</label>
+                  <textarea className="textarea" rows={7} value={jobForm.requirements} onChange={(e) => setJobForm((p) => ({ ...p, requirements: e.target.value }))} />
+                </div>
+
+                <div className="row">
+                  <div className="field">
+                    <label>Time Limit (seconds)</label>
+                    <input className="input" type="number" value={jobForm.timeLimitSec} onChange={(e) => setJobForm((p) => ({ ...p, timeLimitSec: e.target.value }))} />
+                  </div>
+                  <div className="field">
+                    <label>Question Count</label>
+                    <input className="input" type="number" value={jobForm.questionCount} onChange={(e) => setJobForm((p) => ({ ...p, questionCount: e.target.value }))} />
+                  </div>
+                </div>
+
+                <div className="row">
+                  <div className="field">
+                    <label>Weight Resume (0..1)</label>
+                    <input className="input" type="number" step="0.05" value={jobForm.weightResume} onChange={(e) => setJobForm((p) => ({ ...p, weightResume: e.target.value }))} />
+                  </div>
+                  <div className="field">
+                    <label>Weight Interview (0..1)</label>
+                    <input className="input" type="number" step="0.05" value={jobForm.weightInterview} onChange={(e) => setJobForm((p) => ({ ...p, weightInterview: e.target.value }))} />
+                  </div>
+                </div>
+
+                <div className="row">
+                  <button className="btn btn-success" onClick={createJob}>Create Job</button>
+                  {selectedJob && <button className="btn btn-danger" onClick={() => deleteJob(selectedJob.id)}>Delete Selected Job</button>}
+                </div>
+              </section>
+
+              <section className="panel">
+                <div className="panel-header"><h2>Ranked Candidates</h2></div>
+
+                <div className="row">
+                  <div className="field">
+                    <label>Selected Job</label>
+                    <select className="input" value={selectedJobId} onChange={(e) => setSelectedJobId(e.target.value)}>
+                      {jobs.length === 0 && <option value="">No jobs yet</option>}
+                      {jobs.map((j) => <option key={j.id} value={j.id}>{j.title}</option>)}
+                    </select>
+                  </div>
+
+                  <div className="field">
+                    <label>Top N</label>
+                    <input className="input" type="number" value={topN} onChange={(e) => setTopN(Number(e.target.value) || 15)} />
+                  </div>
+                </div>
+
+                <div className="row">
+                  <button className="btn btn-secondary" onClick={() => setApplications([])}>Clear All Candidates</button>
+                </div>
+
+                {!selectedJob && <div className="muted">Create/select a job first.</div>}
+                {selectedJob && rankedForSelectedJob.length === 0 && <div className="muted">No candidates yet for this job.</div>}
+
+                {selectedJob && rankedForSelectedJob.slice(0, topN).map((a, idx) => (
+                  <div key={a.id} className="card">
+                    <div className="card-row">
+                      <div className="badge">#{idx + 1}</div>
+                      <div className="card-title">
+                        <div className="name">{a.candidateName}</div>
+                        <div className="small">{a.candidateEmail || "—"}</div>
+                      </div>
+                      <div className="scores">
+                        <div className="score">Final: <b>{a.computedFinalScore ?? a.finalScore}</b></div>
+                        <div className="score">Resume: {a.resumeScore}</div>
+                        <div className="score">Interview: {a.computedInterviewScore ?? a.interviewScore}</div>
+                      </div>
+                    </div>
+
+                    <details className="details">
+                      <summary>Open details</summary>
+
+                      <div className="details-grid">
+                        <div>
+                          <h4>Resume ATS Evaluation</h4>
+                          <div className="small"><b>Match:</b> {a.ats?.match_score ?? 0}%</div>
+                          <div className="small"><b>Assessment:</b> {a.ats?.qualification_assessment || "—"}</div>
+                          <div className="small"><b>Strengths:</b> {ensureArray(a.ats?.strengths).join(" • ") || "—"}</div>
+                          <div className="small"><b>Weaknesses:</b> {ensureArray(a.ats?.weaknesses).join(" • ") || "—"}</div>
+                        </div>
+
+                        <div>
+                          <h4>Overall Interview Summary</h4>
+                          <pre className="pre">{a.interviewSummary || "—"}</pre>
+                        </div>
+                      </div>
+
+                      <details className="details">
+                        <summary>Resume Content (Extracted)</summary>
+                        <pre className="pre">{a.resumeExtracted || "—"}</pre>
+                      </details>
+
+                      <details className="details">
+                        <summary>Interview Questions, Answers, and Feedback</summary>
+                        {ensureArray(a.interviews).map((it, i) => (
+                          <div key={i} className="qa-item">
+                            <div className="q"><b>Q{i + 1}:</b> {it.question}</div>
+                            <div className="a"><b>A:</b> {it.answer || "—"}</div>
+                            <div className="f"><b>Feedback:</b> {it.feedback || "—"}</div>
+                          </div>
+                        ))}
+                      </details>
+
+                      <div className="row">
+                        <button className="btn btn-primary" disabled={downloadingDoc} onClick={() => downloadDocx(a)}>
+                          {downloadingDoc ? "Generating..." : "Download HR Report (DOCX)"}
+                        </button>
+                      </div>
+                    </details>
+                  </div>
+                ))}
+              </section>
+            </div>
+          )}
+        </main>
+
+        <footer className="footer">
+          <div className="small muted">
+            Good Luck
+          </div>
+        </footer>
+      </div>
+    );
+  }

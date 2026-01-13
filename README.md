@@ -1,4 +1,4 @@
-# AI Interview Coach (AI Hiring Tool)
+# AI Hiring Tool
 
 A full-stack recruitment support system that helps organizations screen
 candidates faster by combining: - **ATS-style resume evaluation** (match
